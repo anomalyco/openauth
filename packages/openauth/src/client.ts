@@ -724,12 +724,19 @@ interface CacheEntry<T> {
   value?: T
   fetchedAt: number
   expiresAt: number
-  inflight?: Promise<T>
+  /** When a request last started refreshing this entry. */
+  refreshingSince?: number
 }
 
 const DEFAULT_CACHE_TTL = 10 * 60 * 1000
 /** Minimum gap between JWKS re-fetches forced by a token the cached keys reject. */
 const JWKS_FORCED_REFETCH_GAP = 30 * 1000
+/**
+ * How long a refresh started by another request counts as running. Past it,
+ * the request that started it has most likely ended (its I/O with it), and
+ * the next caller refreshes for itself.
+ */
+const REFRESH_TIMEOUT = 10 * 1000
 
 const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 /** How much longer to wait between polls when told to slow down (RFC 8628 §3.5). */
@@ -771,8 +778,16 @@ export function clearClientCache() {
 
 /**
  * Return the cached value for `key`, fetching it when it is missing or older
- * than its TTL (or when `force` is set). Concurrent callers share one fetch.
- * A failed refresh falls back to the previous value when there is one.
+ * than its TTL (or when `force` is set). A failed refresh falls back to the
+ * previous value when there is one.
+ *
+ * Only settled values are shared, never a pending fetch. In Cloudflare
+ * Workers a fetch belongs to the request that started it: when that request
+ * ends, the fetch never settles (or rejects with "This promise was created by
+ * a request that has since ended"), and any other request awaiting it fails
+ * to verify a valid token (AlUmmahNow#2199). So a caller with no usable value
+ * fetches for itself, and while another request refreshes an expired value,
+ * callers keep using that value instead of waiting.
  */
 async function cached<T>(
   cache: Map<string, CacheEntry<T>>,
@@ -783,40 +798,36 @@ async function cached<T>(
 ): Promise<T> {
   const now = Date.now()
   const entry = cache.get(key)
-  if (entry?.inflight) return entry.inflight
-  if (entry?.value !== undefined && !force && now < entry.expiresAt)
-    return entry.value
-  const inflight = load().then(
-    (value) => {
+  if (entry?.value !== undefined && !force) {
+    if (now < entry.expiresAt) return entry.value
+    const since = entry.refreshingSince
+    // since > now: the clock moved back; do not trust the marker.
+    if (since !== undefined && since <= now && now - since < REFRESH_TIMEOUT)
+      return entry.value
+  }
+  if (entry) cache.set(key, { ...entry, refreshingSince: now })
+  let value: T
+  try {
+    value = await load()
+  } catch (err) {
+    const prev = cache.get(key)
+    if (prev?.value !== undefined) {
+      // Serve the stale value; retry after a short back-off, not every call.
       cache.set(key, {
-        value,
-        fetchedAt: Date.now(),
-        expiresAt: Date.now() + ttl,
+        value: prev.value,
+        fetchedAt: prev.fetchedAt,
+        expiresAt: Date.now() + Math.min(ttl, JWKS_FORCED_REFETCH_GAP),
       })
-      return value
-    },
-    (err) => {
-      const prev = cache.get(key)
-      if (prev?.value !== undefined) {
-        // Serve the stale value; retry after a short back-off, not every call.
-        cache.set(key, {
-          value: prev.value,
-          fetchedAt: prev.fetchedAt,
-          expiresAt: Date.now() + Math.min(ttl, JWKS_FORCED_REFETCH_GAP),
-        })
-        return prev.value
-      }
-      cache.delete(key)
-      throw err
-    },
-  )
+      return prev.value
+    }
+    throw err
+  }
   cache.set(key, {
-    value: entry?.value,
-    fetchedAt: entry?.fetchedAt ?? 0,
-    expiresAt: entry?.expiresAt ?? 0,
-    inflight,
+    value,
+    fetchedAt: Date.now(),
+    expiresAt: Date.now() + ttl,
   })
-  return inflight
+  return value
 }
 
 async function fetchJSON(f: FetchLike, url: string) {
@@ -877,7 +888,12 @@ export function createClient(input: ClientInput): Client {
    */
   async function refetchJWKSForUnknownKey() {
     const entry = jwksCache.get(issuer!)
-    const elapsed = entry ? Date.now() - entry.fetchedAt : Infinity
+    // A refresh another request started counts too, so concurrent rejected
+    // tokens do not each start one.
+    const last = entry
+      ? Math.max(entry.fetchedAt, entry.refreshingSince ?? 0)
+      : undefined
+    const elapsed = last !== undefined ? Date.now() - last : Infinity
     // elapsed < 0: the clock moved back (tests, VM resume); do not trust it.
     if (elapsed >= 0 && elapsed < JWKS_FORCED_REFETCH_GAP) return undefined
     return getJWKS(true)
