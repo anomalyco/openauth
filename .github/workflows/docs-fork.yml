@@ -3,12 +3,13 @@ name: docs-fork
 on:
   push:
     branches: [master, main, feat/rtl-i18n-support]
+  pull_request:
+    branches: [master]
+    paths: ["www/**", ".github/workflows/docs-fork.yml"]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -48,14 +49,19 @@ jobs:
           BASE_PATH: /openauth
 
       - name: Setup Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v4
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: www/dist
 
   deploy:
+    permissions:
+      pages: write
+      id-token: write
     needs: build
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'

@@ -23,7 +23,7 @@
   },
   "pnpm": {
     "overrides": {
-      "minimatch": ">=11.0.1"
+      "typedoc>minimatch": "9.0.9"
     }
   }
 }
