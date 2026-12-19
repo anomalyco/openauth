@@ -582,11 +582,12 @@ export function issuer<
       )
     },
     forward(ctx, response) {
-      return ctx.newResponse(
-        response.body,
-        response.status as any,
-        Object.fromEntries(response.headers.entries()),
-      )
+      // Pass the Headers object through so multiple Set-Cookie headers are kept
+      // and merged with cookies already set on the context.
+      return ctx.newResponse(response.body, {
+        status: response.status as any,
+        headers: response.headers as any,
+      })
     },
     async set(ctx, key, maxAge, value) {
       setCookie(ctx, key, await encrypt(value), {

@@ -119,6 +119,43 @@ describe("code flow", () => {
   })
 })
 
+describe("forward", () => {
+  test("preserves multiple Set-Cookie headers and ctx cookies", async () => {
+    const forwardAuth = issuer({
+      ...issuerConfig,
+      storage: MemoryStorage(),
+      providers: {
+        dummy: {
+          type: "dummy",
+          init(route, ctx) {
+            route.get("/authorize", async (c) => {
+              await ctx.set(c, "ctx_cookie", 60, { hello: "world" })
+              const headers = new Headers({ "content-type": "text/plain" })
+              headers.append("set-cookie", "first=1; Path=/")
+              headers.append("set-cookie", "second=2; Path=/")
+              return ctx.forward(
+                c,
+                new Response("ok", { status: 200, headers }),
+              )
+            })
+          },
+        } satisfies Provider<{ email: string }>,
+      },
+    })
+    const response = await forwardAuth.request(
+      "https://auth.example.com/dummy/authorize",
+    )
+    expect(response.status).toBe(200)
+    expect(response.headers.get("content-type")).toBe("text/plain")
+    expect(await response.text()).toBe("ok")
+    const cookies = response.headers.getSetCookie()
+    expect(cookies).toHaveLength(3)
+    expect(cookies.some((c) => c.startsWith("ctx_cookie="))).toBe(true)
+    expect(cookies).toContain("first=1; Path=/")
+    expect(cookies).toContain("second=2; Path=/")
+  })
+})
+
 describe("client credentials flow", () => {
   test("success", async () => {
     const client = createClient({
